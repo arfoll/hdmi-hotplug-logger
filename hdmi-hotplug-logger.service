@@ -1,0 +1,12 @@
+[Unit]
+Description=HDMI hotplug, DRM, ELD, SCDC logger and auto-recovery watchdog
+After=systemd-udevd.service kodi-gbm.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/hdmi-hotplug-logger --recover
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,725 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Brendan Le Foll
+"""HDMI hotplug, i915 DRM, ALSA ELD, and SCDC logger with optional auto-recovery."""
+
+import argparse
+import ctypes
+import errno
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import selectors
+import signal
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+CONNECTOR_NAME = "HDMI-A-1"
+TARGET_MODE = "3840x2160"
+FOLLOWUP_DELAYS = (3.0, 8.0, 15.0)
+DISCONNECTED_DETECT_DELAYS = (4.0, 10.0, 20.0)
+DISCONNECTED_POLL_INTERVAL = 15.0  # HPD-pin detect reprobe while disconnected (no I2C when HPD low)
+STATE_CHECK_INTERVAL = 30.0        # pure in-memory sysfs/procfs check
+RECOVERY_COOLDOWN = 10.0
+POST_RECOVERY_UEVENT_GRACE = 4.0
+LOCK_PATH = "/run/hdmi-hotplug-logger.lock"
+KODI_JSONRPC_HOST = "127.0.0.1"
+KODI_JSONRPC_PORT = 9090
+
+NETLINK_KOBJECT_UEVENT = 15
+I2C_RDWR = 0x0707
+I2C_M_RD = 0x0001
+SCDC_ADDR = 0x54
+
+
+class I2cMsg(ctypes.Structure):
+    _fields_ = [
+        ("addr", ctypes.c_uint16),
+        ("flags", ctypes.c_uint16),
+        ("len", ctypes.c_uint16),
+        ("buf", ctypes.POINTER(ctypes.c_uint8)),
+    ]
+
+
+class I2cRdwrIoctlData(ctypes.Structure):
+    _fields_ = [
+        ("msgs", ctypes.POINTER(I2cMsg)),
+        ("nmsgs", ctypes.c_uint32),
+    ]
+
+
+def ts() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def log(msg: str) -> None:
+    print(f"[{ts()}] {msg}", flush=True)
+
+
+def read_text(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError as e:
+        return f"<err:{e.errno}>"
+
+
+def write_text(path: str, value: str) -> bool:
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(value)
+        return True
+    except OSError as e:
+        log(f"WARN: write_text({path}, {value!r}) failed: {e}")
+        return False
+
+
+def find_connector():
+    matches = sorted(glob.glob(f"/sys/class/drm/card*-{CONNECTOR_NAME}"))
+    if not matches:
+        return None, None, None
+    conn_dir = matches[0]
+    m = re.search(r"/card(\d+)-", conn_dir)
+    card_num = m.group(1) if m else "1"
+    i2c_dev = None
+    ddc_link = os.path.join(conn_dir, "ddc")
+    if os.path.islink(ddc_link):
+        target = os.path.basename(os.path.realpath(ddc_link))
+        if target.startswith("i2c-"):
+            i2c_dev = f"/dev/{target}"
+    return conn_dir, card_num, i2c_dev
+
+
+def read_edid_summary(conn_dir: str) -> str:
+    edid_path = os.path.join(conn_dir, "edid")
+    try:
+        with open(edid_path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        return f"err({e.errno})"
+    if not data:
+        return "0B"
+    digest = hashlib.sha256(data).hexdigest()[:8]
+    return f"{len(data)}B(sha={digest})"
+
+
+def read_scdc(i2c_dev: str):
+    """Return (formatted_str, dict_or_None)."""
+    if not i2c_dev or not os.path.exists(i2c_dev):
+        return "no_i2c_dev", None
+    try:
+        fd = os.open(i2c_dev, os.O_RDWR)
+    except OSError as e:
+        return f"open_err({errno.errorcode.get(e.errno, e.errno)})", None
+
+    def read_reg(reg: int) -> int:
+        wbuf = (ctypes.c_uint8 * 1)(reg)
+        rbuf = (ctypes.c_uint8 * 1)()
+        msgs = (I2cMsg * 2)(
+            I2cMsg(SCDC_ADDR, 0, 1, wbuf),
+            I2cMsg(SCDC_ADDR, I2C_M_RD, 1, rbuf),
+        )
+        data = I2cRdwrIoctlData(msgs, 2)
+        fcntl.ioctl(fd, I2C_RDWR, data)
+        return int(rbuf[0])
+
+    try:
+        # Probe TMDS_Config (0x20) first; abort early on NAK to avoid extra bus errors
+        tmds_cfg = read_reg(0x20)
+        scram_stat = read_reg(0x21)
+        flags0 = read_reg(0x40)
+        flags1 = read_reg(0x41)
+        upd0 = read_reg(0x10)
+        sink_ver = read_reg(0x01)
+        regs = {
+            "tmds_cfg": tmds_cfg,
+            "scram_stat": scram_stat,
+            "flags0": flags0,
+            "flags1": flags1,
+            "upd0": upd0,
+            "ver": sink_ver,
+        }
+        fmt = (
+            f"tmds_cfg=0x{tmds_cfg:02x} scram_stat=0x{scram_stat:02x} "
+            f"flags0=0x{flags0:02x} flags1=0x{flags1:02x} "
+            f"upd0=0x{upd0:02x} ver=0x{sink_ver:02x}"
+        )
+        return fmt, regs
+    except OSError as e:
+        code = errno.errorcode.get(e.errno, str(e.errno))
+        return f"err({code}:{e.strerror})", None
+    finally:
+        os.close(fd)
+
+
+def read_i915_crtc_info(card_num: str):
+    """Return (summary_str, info_dict)."""
+    info_path = f"/sys/kernel/debug/dri/{card_num}/i915_display_info"
+    info = {
+        "active": False,
+        "crtc_id": None,
+        "first_crtc_id": None,
+        "port_clock": 0,
+    }
+    try:
+        with open(info_path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError as e:
+        return f"err({e.errno})", info
+
+    crtc_section = text.split("Connector info", 1)[0]
+    blocks = re.split(r"(?=^\[CRTC:)", crtc_section, flags=re.MULTILINE)
+    target_block = None
+    for blk in blocks:
+        m_id = re.match(r"^\[CRTC:(\d+):", blk)
+        if m_id and info["first_crtc_id"] is None:
+            info["first_crtc_id"] = int(m_id.group(1))
+        if CONNECTOR_NAME in blk:
+            target_block = blk
+            if m_id:
+                info["crtc_id"] = int(m_id.group(1))
+            break
+    if not target_block:
+        return "no_active_crtc_for_connector", info
+
+    header = target_block.splitlines()[0].strip().rstrip(":")
+    uapi_m = re.search(r"uapi:\s*([^\n]+)", target_block)
+    hw_m = re.search(r"hw:\s*([^\n]+)", target_block)
+    bpp_m = re.search(r"bpp=(\d+)", target_block)
+    clk_m = re.search(r"port_clock=(\d+)", target_block)
+    vis_planes = re.findall(
+        r"\[PLANE:[^\]]+\][^\n]*\n\s+uapi:\s*\[FB:(\d+)\]\s*([^,\n]+).*visible=visible",
+        target_block,
+    )
+
+    uapi_str = uapi_m.group(1).strip() if uapi_m else "?"
+    uapi_str = re.sub(r'(mode="[^"]+":\s*\d+\s+\d+).*', r"\1", uapi_str)
+    hw_str = hw_m.group(1).strip() if hw_m else "?"
+    bpp = bpp_m.group(1) if bpp_m else "?"
+    clk = int(clk_m.group(1)) if clk_m else 0
+    info["port_clock"] = clk
+    info["active"] = "active=yes" in hw_str
+    planes_str = (
+        ",".join(f"FB:{fb}({fmt.split()[0]})" for fb, fmt in vis_planes)
+        if vis_planes
+        else "none"
+    )
+    summary = (
+        f"{header} uapi=[{uapi_str}] hw=[{hw_str}] bpp={bpp} "
+        f"port_clk={clk} visible_planes=[{planes_str}]"
+    )
+    return summary, info
+
+
+def read_hpd_storm(card_num: str) -> str:
+    raw = read_text(f"/sys/kernel/debug/dri/{card_num}/i915_hpd_storm_ctl")
+    return " ".join(raw.split())
+
+
+def read_eld_summary() -> str:
+    found = []
+    for path in sorted(glob.glob("/proc/asound/card*/eld#*")):
+        txt = read_text(path)
+        if "monitor_present\t\t1" in txt or "eld_valid\t\t1" in txt:
+            pres = "1" if "monitor_present\t\t1" in txt else "0"
+            valid = "1" if "eld_valid\t\t1" in txt else "0"
+            name_m = re.search(r"^monitor_name\s+(.*)$", txt, re.MULTILINE)
+            name = name_m.group(1).strip() if name_m else ""
+            found.append(f"{os.path.basename(path)}(present={pres},valid={valid},name='{name}')")
+    return "; ".join(found) if found else "none(present=0)"
+
+
+def read_light_state():
+    """Read only in-memory kernel state (zero I2C / DDC bus traffic)."""
+    conn_dir, card_num, _ = find_connector()
+    if not conn_dir:
+        return None
+    return (
+        read_text(os.path.join(conn_dir, "status")),
+        read_text(os.path.join(conn_dir, "enabled")),
+        read_text(os.path.join(conn_dir, "dpms")),
+        read_eld_summary(),
+        read_hpd_storm(card_num),
+    )
+
+
+def log_snapshot(reason: str):
+    """Log full state snapshot and return structured dict for watchdog evaluation."""
+    conn_dir, card_num, i2c_dev = find_connector()
+    if not conn_dir:
+        log(f"SNAP [{reason}] connector {CONNECTOR_NAME} not found")
+        return None
+
+    status = read_text(os.path.join(conn_dir, "status"))
+    enabled = read_text(os.path.join(conn_dir, "enabled"))
+    dpms = read_text(os.path.join(conn_dir, "dpms"))
+    edid = read_edid_summary(conn_dir)
+    pm = read_text(f"/sys/class/drm/card{card_num}/device/power/runtime_status")
+    storm = read_hpd_storm(card_num)
+    crtc_str, crtc_info = read_i915_crtc_info(card_num)
+    eld = read_eld_summary()
+
+    if status == "connected":
+        scdc_str, scdc_regs = read_scdc(i2c_dev)
+    else:
+        scdc_str, scdc_regs = f"skipped({status})", None
+
+    log(
+        f"SNAP [{reason}] conn={CONNECTOR_NAME} status={status} enabled={enabled} "
+        f"dpms={dpms} edid={edid} pm={pm} hpd_storm=({storm})"
+    )
+    log(f"SNAP [{reason}] crtc: {crtc_str}")
+    log(f"SNAP [{reason}] eld: {eld} | scdc({i2c_dev}): {scdc_str}")
+
+    return {
+        "conn_dir": conn_dir,
+        "card_num": card_num,
+        "i2c_dev": i2c_dev,
+        "status": status,
+        "enabled": enabled,
+        "dpms": dpms,
+        "crtc": crtc_info,
+        "scdc": scdc_regs,
+    }
+
+
+def kodi_is_playing() -> bool:
+    """Query Kodi's local TCP JSON-RPC server (port 9090) for active media playback."""
+    payload = json.dumps(
+        {"jsonrpc": "2.0", "method": "Player.GetActivePlayers", "id": 1}
+    ).encode("utf-8")
+    try:
+        with socket.create_connection((KODI_JSONRPC_HOST, KODI_JSONRPC_PORT), timeout=1.5) as s:
+            s.settimeout(1.5)
+            s.sendall(payload + b"\n")
+            data = s.recv(4096)
+        if not data:
+            return False
+        resp = json.loads(data.decode("utf-8", errors="replace").splitlines()[0])
+        players = resp.get("result", [])
+        return isinstance(players, list) and len(players) > 0
+    except (OSError, ValueError):
+        return False
+
+
+def diagnose_recovery_need(snap):
+    """Return a reason string if link needs recovery, else None."""
+    if not snap or snap["status"] != "connected":
+        return None
+
+    crtc = snap["crtc"]
+    if not crtc["active"] or snap["enabled"] != "enabled" or snap["dpms"] != "On":
+        return f"crtc_inactive(active={crtc['active']},enabled={snap['enabled']},dpms={snap['dpms']})"
+
+    # HDMI 2.0 (>340 MHz) requires SCDC scrambling + 1/40 clock ratio + TMDS lock
+    if crtc["port_clock"] > 340000:
+        regs = snap["scdc"]
+        if regs is None:
+            # I2C/SCDC unavailable right now (e.g. AVR still booting); wait for next check
+            return None
+        tmds_cfg = regs["tmds_cfg"]
+        scram_stat = regs["scram_stat"]
+        flags0 = regs["flags0"]
+        if tmds_cfg != 0x03 or scram_stat != 0x01 or (flags0 & 0x0F) != 0x0F:
+            return (
+                f"scdc_unlocked(port_clk={crtc['port_clock']},"
+                f"tmds_cfg=0x{tmds_cfg:02x},scram_stat=0x{scram_stat:02x},flags0=0x{flags0:02x})"
+            )
+
+    return None
+
+
+def scdc_is_healthy(snap) -> bool:
+    if not snap or snap["status"] != "connected":
+        return False
+    crtc = snap["crtc"]
+    if not crtc["active"] or snap["enabled"] != "enabled" or snap["dpms"] != "On":
+        return False
+    if crtc["port_clock"] > 340000:
+        regs = snap["scdc"]
+        if regs is None:
+            return False
+        return (
+            regs["tmds_cfg"] == 0x03
+            and regs["scram_stat"] == 0x01
+            and (regs["flags0"] & 0x0F) == 0x0F
+        )
+    return True
+
+
+def trigger_detect_reprobe(reason: str) -> bool:
+    """Ask DRM to re-check the physical HPD pin while status is disconnected."""
+    conn_dir, _, _ = find_connector()
+    if not conn_dir:
+        return False
+    status_path = os.path.join(conn_dir, "status")
+    if read_text(status_path) != "disconnected":
+        return False
+    write_text(status_path, "detect\n")
+    new_status = read_text(status_path)
+    if new_status != "disconnected":
+        log(f"DETECT_REPROBE [{reason}] flipped {CONNECTOR_NAME} status: disconnected -> {new_status}")
+        return True
+    return False
+
+
+def wait_no_drm_master(card_num: str, timeout: float = 5.0) -> bool:
+    clients_path = f"/sys/kernel/debug/dri/{card_num}/clients"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        txt = read_text(clients_path)
+        has_master = False
+        for line in txt.splitlines()[1:]:
+            cols = line.split()
+            # columns: command tgid dev master a uid magic name id
+            if len(cols) >= 4 and cols[3] == "y":
+                has_master = True
+                break
+        if not has_master:
+            return True
+        time.sleep(0.15)
+    return False
+
+
+def disable_crtc_and_hold(card_num: str, crtc_id: int, hold_sec: float = 2.0) -> bool:
+    """Directly turn CRTC off via libdrm drmModeSetCrtc(fb=0) and hold DRM master."""
+    dev_path = f"/dev/dri/card{card_num}"
+    try:
+        libdrm = ctypes.CDLL("libdrm.so.2")
+        libdrm.drmModeSetCrtc.argtypes = [
+            ctypes.c_int,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        libdrm.drmModeSetCrtc.restype = ctypes.c_int
+    except OSError as e:
+        log(f"RECOVERY WARN: failed to load libdrm.so.2: {e}")
+        return False
+
+    fd = None
+    try:
+        fd = os.open(dev_path, os.O_RDWR | os.O_CLOEXEC)
+        rc = libdrm.drmModeSetCrtc(fd, int(crtc_id), 0, 0, 0, None, 0, None)
+        time.sleep(0.2)
+        _, info = read_i915_crtc_info(card_num)
+        log(f"RECOVERY crtc_off rc={rc} active={info['active']} port_clk={info['port_clock']}")
+        time.sleep(hold_sec)
+        return rc == 0 and not info["active"]
+    except OSError as e:
+        log(f"RECOVERY WARN: disable_crtc_and_hold({dev_path}) failed: {e}")
+        return False
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def perform_recovery(reason: str, force: bool = False) -> bool:
+    conn_dir, card_num, _ = find_connector()
+    if not conn_dir:
+        log(f"RECOVERY aborted: connector {CONNECTOR_NAME} not found")
+        return False
+
+    if not force and kodi_is_playing():
+        log(f"RECOVERY skipped ({reason}): Kodi has an active player")
+        return False
+
+    lock_fd = None
+    try:
+        lock_fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log(f"RECOVERY skipped ({reason}): another recovery is already running")
+            return False
+
+        conn_id = read_text(os.path.join(conn_dir, "connector_id"))
+        _, crtc_info = read_i915_crtc_info(card_num)
+        crtc_id = crtc_info["crtc_id"] or crtc_info["first_crtc_id"]
+        status_path = os.path.join(conn_dir, "status")
+
+        log(f"RECOVERY starting: reason={reason} conn_id={conn_id} crtc_id={crtc_id}")
+        try:
+            subprocess.run(["systemctl", "stop", "kodi-gbm.service"], check=False, timeout=15)
+            no_master = wait_no_drm_master(card_num, timeout=5.0)
+            if not no_master:
+                log("RECOVERY WARN: DRM master still held after stopping kodi-gbm")
+
+            if crtc_id:
+                disable_crtc_and_hold(card_num, crtc_id, hold_sec=2.0)
+            else:
+                write_text(status_path, "off\n")
+                time.sleep(2.0)
+
+            write_text(status_path, "detect\n")
+            time.sleep(0.5)
+
+            if read_text(status_path) == "connected" and conn_id.isdigit() and crtc_id:
+                proc = subprocess.Popen(
+                    ["modetest", "-M", "i915", "-s", f"{conn_id}@{crtc_id}:{TARGET_MODE}"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                try:
+                    time.sleep(1.2)
+                    out, _ = proc.communicate(input="\n", timeout=8)
+                    first_lines = " | ".join(line.strip() for line in out.splitlines()[:3] if line.strip())
+                    log(f"RECOVERY modetest rc={proc.returncode}: {first_lines}")
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    log("RECOVERY modetest timed out and was killed")
+                time.sleep(0.5)
+            else:
+                log(
+                    f"RECOVERY skipped modetest (status={read_text(status_path)}, "
+                    f"conn_id={conn_id}, crtc_id={crtc_id})"
+                )
+        finally:
+            subprocess.run(["systemctl", "start", "kodi-gbm.service"], check=False, timeout=15)
+
+        time.sleep(3.0)
+        log_snapshot("post_recovery")
+        return True
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)
+
+
+def parse_uevent(raw: bytes):
+    parts = [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00") if p]
+    if not parts:
+        return None, {}
+    header = parts[0]
+    props = {}
+    for item in parts[1:]:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            props[k] = v
+    return header, props
+
+
+def drain_socket(sock: socket.socket) -> int:
+    drained = 0
+    while True:
+        try:
+            sock.recv(16384)
+            drained += 1
+        except BlockingIOError:
+            break
+    return drained
+
+
+def run_monitor(enable_recovery: bool) -> int:
+    stop = False
+    sig_r, sig_w = os.pipe()
+    os.set_blocking(sig_r, False)
+    os.set_blocking(sig_w, False)
+    old_wakeup_fd = signal.set_wakeup_fd(sig_w, warn_on_full_buffer=False)
+
+    def handle_sig(_signum, _frame):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_KOBJECT_UEVENT)
+    sock.bind((0, 1))
+    sock.setblocking(False)
+
+    sel = selectors.DefaultSelector()
+    sel.register(sock, selectors.EVENT_READ, data="netlink")
+    sel.register(sig_r, selectors.EVENT_READ, data="signal")
+
+    mode_str = "watchdog+recovery" if enable_recovery else "read-only"
+    log(f"hdmi-hotplug-logger started ({mode_str}, netlink uevent + missed-HPD detect)")
+    startup_snap = log_snapshot("startup")
+    last_light_state = read_light_state()
+
+    now = time.monotonic()
+    next_state_check = now + STATE_CHECK_INTERVAL
+    next_disc_poll = now + DISCONNECTED_POLL_INTERVAL
+
+    # list of (monotonic_deadline, kind, label)
+    # kind: "check" (snapshot + optional recovery) | "detect" (reprobe if disconnected)
+    pending_timers = []
+    event_seq = 0
+    episode_id = 0
+    recovered_episode = -1
+    last_recovery_end = 0.0
+    ignore_uevents_until = 0.0
+
+    # Schedule initial startup check if recovery is enabled and we booted into a broken state
+    if enable_recovery and startup_snap:
+        episode_id += 1
+        pending_timers.append((now + 3.0, "check", "startup+3s"))
+
+    def schedule_for_event(ev_label: str, snap):
+        nonlocal episode_id, pending_timers
+        episode_id += 1
+        base = time.monotonic()
+        pending_timers = []
+        if snap and snap["status"] == "disconnected":
+            for d in DISCONNECTED_DETECT_DELAYS:
+                pending_timers.append((base + d, "detect", f"{ev_label}+{int(d)}s"))
+        else:
+            for d in FOLLOWUP_DELAYS:
+                pending_timers.append((base + d, "check", f"{ev_label}+{int(d)}s"))
+        pending_timers.sort(key=lambda x: x[0])
+
+    def maybe_recover(snap, label: str):
+        nonlocal recovered_episode, last_recovery_end, ignore_uevents_until, pending_timers, last_light_state
+        if not enable_recovery or not snap:
+            return
+        if scdc_is_healthy(snap):
+            return
+        reason = diagnose_recovery_need(snap)
+        if not reason:
+            return
+        now_t = time.monotonic()
+        if recovered_episode == episode_id:
+            log(f"RECOVERY already attempted for episode #{episode_id} ({label}: {reason}); waiting for next HPD")
+            return
+        if now_t - last_recovery_end < RECOVERY_COOLDOWN:
+            rem = RECOVERY_COOLDOWN - (now_t - last_recovery_end)
+            log(f"RECOVERY deferred by cooldown ({rem:.1f}s remaining) [{label}: {reason}]")
+            retry_at = last_recovery_end + RECOVERY_COOLDOWN + 0.5
+            has_later = any(t[1] == "check" and t[0] >= retry_at - 0.1 for t in pending_timers)
+            if not has_later:
+                pending_timers.append((retry_at, "check", f"{label}:after_cooldown"))
+                pending_timers.sort(key=lambda x: x[0])
+            return
+
+        recovered_episode = episode_id
+        pending_timers = []
+        if not perform_recovery(f"{label}:{reason}"):
+            return
+        drained = drain_socket(sock)
+        if drained:
+            log(f"RECOVERY drained {drained} self-generated netlink uevents")
+        last_recovery_end = time.monotonic()
+        ignore_uevents_until = last_recovery_end + POST_RECOVERY_UEVENT_GRACE
+        last_light_state = read_light_state()
+
+    try:
+        while not stop:
+            now = time.monotonic()
+            next_due = next_state_check
+            if enable_recovery and next_disc_poll < next_due:
+                next_due = next_disc_poll
+            if pending_timers and pending_timers[0][0] < next_due:
+                next_due = pending_timers[0][0]
+            timeout = max(0.0, next_due - now)
+
+            events = sel.select(timeout=timeout)
+            for key, _mask in events:
+                if key.data == "signal":
+                    try:
+                        os.read(sig_r, 64)
+                    except BlockingIOError:
+                        pass
+                    continue
+                while True:
+                    try:
+                        raw = sock.recv(16384)
+                    except BlockingIOError:
+                        break
+                    header, props = parse_uevent(raw)
+                    if props.get("SUBSYSTEM") != "drm":
+                        continue
+                    if time.monotonic() < ignore_uevents_until:
+                        continue
+                    event_seq += 1
+                    interesting = {
+                        k: props[k]
+                        for k in ("ACTION", "DEVNAME", "HOTPLUG", "CONNECTOR", "PROPERTY", "SUBSYSTEM")
+                        if k in props
+                    }
+                    log(f"DRM_UEVENT #{event_seq}: {header} props={interesting}")
+                    snap = log_snapshot(f"ev#{event_seq}+0s")
+                    last_light_state = read_light_state()
+                    schedule_for_event(f"ev#{event_seq}", snap)
+            if stop:
+                break
+
+            now = time.monotonic()
+            while pending_timers and pending_timers[0][0] <= now:
+                _due, kind, label = pending_timers.pop(0)
+                if kind == "detect":
+                    flipped = trigger_detect_reprobe(label)
+                    if flipped:
+                        # Status just flipped disconnected -> connected; check & recover after brief settle
+                        snap = log_snapshot(f"{label}:flipped")
+                        last_light_state = read_light_state()
+                        schedule_for_event(f"detect#{event_seq}", snap)
+                    else:
+                        log_snapshot(label)
+                        last_light_state = read_light_state()
+                else:
+                    snap = log_snapshot(label)
+                    last_light_state = read_light_state()
+                    maybe_recover(snap, label)
+                now = time.monotonic()
+
+            if enable_recovery and now >= next_disc_poll:
+                next_disc_poll = now + DISCONNECTED_POLL_INTERVAL
+                if not pending_timers and time.monotonic() >= ignore_uevents_until:
+                    if trigger_detect_reprobe("periodic_poll"):
+                        snap = log_snapshot("periodic_poll:flipped")
+                        last_light_state = read_light_state()
+                        schedule_for_event("poll_flip", snap)
+
+            if now >= next_state_check:
+                next_state_check = now + STATE_CHECK_INTERVAL
+                cur_state = read_light_state()
+                if cur_state != last_light_state:
+                    log(f"STATE_CHANGE (no uevent): prev={last_light_state} cur={cur_state}")
+                    snap = log_snapshot("state_change")
+                    last_light_state = cur_state
+                    if enable_recovery and snap and snap["status"] == "connected":
+                        schedule_for_event("state_change", snap)
+    finally:
+        sel.close()
+        sock.close()
+        signal.set_wakeup_fd(old_wakeup_fd)
+        os.close(sig_r)
+        os.close(sig_w)
+        log("hdmi-hotplug-logger stopped")
+
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="HDMI hotplug/SCDC logger and auto-recovery watchdog")
+    parser.add_argument("--once", action="store_true", help="Log a single snapshot and exit")
+    parser.add_argument("--recover", action="store_true", help="Enable automatic HDMI SCDC/missed-HPD recovery")
+    parser.add_argument("--recover-now", action="store_true", help="Run a single HDMI recovery cycle and exit")
+    args = parser.parse_args()
+    if args.once:
+        log_snapshot("manual")
+        return 0
+    if args.recover_now:
+        perform_recovery("manual", force=True)
+        return 0
+    return run_monitor(enable_recovery=args.recover)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
